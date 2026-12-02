@@ -1,0 +1,14 @@
+detector,alerts,true_pos,precision,episodes,detected,recall,f1
+SPOOF-001,8,8,1.0,8,8,1.0,1.0
+LAYER-001,7,7,1.0,8,7,0.875,0.933
+WASH-001,5,5,1.0,6,5,0.833,0.909
+WASH-002,5,4,0.8,6,4,0.667,0.727
+ALL RULES,25,24,0.96,28,24,0.857,0.906
+iforest / spoofing,19,14,,8,8,1.0,
+iforest / layering,19,14,,8,6,0.75,
+iforest / wash_trade,19,14,,12,0,0.0,
+iforest (all),19,14,0.737,28,14,0.5,0.596
+autoencoder / spoofing,20,7,,8,4,0.5,
+autoencoder / layering,20,7,,8,1,0.125,
+autoencoder / wash_trade,20,7,,12,0,0.0,
+autoencoder (all),20,7,0.35,28,5,0.179,0.236

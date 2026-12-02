@@ -1,64 +1,56 @@
-# TradeWatch — Design (v0.2, approved)
+# TradeWatch — Design (v0.3-lite, approved)
 
-> Status: **APPROVED (2 Dec 2026)**, with v0.2 corrections: verified rule citations, a pinned DB image, hard negatives, case grouping and an intensity sweep.
-> Decisions locked so far: build locally with Claude Code · Gemini (free tier) as default LLM · pgvector for RAG · spoofing, layering and wash trading in core scope, momentum ignition as a stretch goal.
+> Status: **APPROVED (2 Dec 2026)**. v0.3-lite keeps all of v0.2's detection logic, schemas, evaluation and guardrails, but removes the heavy infrastructure so the project runs with **only Python + uv** (no Docker, no database server, no GPU, no model downloads).
+> Locked: Python-only · in-memory event bus · SQLite (WAL) · Streamlit dashboard · Gemini free tier for narratives · BM25 retrieval for RAG · spoofing, layering and wash trading in core scope (momentum ignition is a stretch goal).
+> v2 roadmap (after the lite version ships): Redis Streams, TimescaleDB + pgvector, FastAPI + React, Docker Compose. The interfaces below are designed so each one is a drop-in swap.
+
+### Changelog
+- **v0.3-lite:** Redis Streams → in-process `EventBus`; TimescaleDB → SQLite in WAL mode; pgvector and sentence-transformers → BM25 over the rule corpus; LSTM autoencoder → scikit-learn MLP autoencoder (LSTM optional if PyTorch is installed later); FastAPI + React → Streamlit; Grafana and Docker dropped.
+- **v0.2:** verified rule citations, hard negatives, case grouping, intensity sweep.
 
 ---
 
 ## 1. Architecture
 
 ```mermaid
-flowchart LR
-    subgraph SIM["Market Simulator (Python)"]
-        A1[Market makers] --> ME
-        A2[Noise traders] --> ME
-        A3[Momentum traders] --> ME
-        A4[Manipulators<br/>spoof / layer / wash] --> ME
-        ME[Matching engine<br/>price-time priority LOB]
-        A4 -. ground-truth labels .-> L
+flowchart TB
+    subgraph RUN["tradewatch run — one Python process"]
+        subgraph SIM["Market simulator"]
+            A1[Market makers] --> ME
+            A2[Noise traders] --> ME
+            A3[Momentum traders] --> ME
+            A5[Legit look-alikes] --> ME
+            A4[Manipulators<br/>spoof / layer / wash] --> ME
+            ME[Matching engine<br/>price-time priority LOB]
+        end
+        ME -->|orders, trades, book| BUS[EventBus<br/>in-memory pub/sub]
+        A4 -. ground-truth labels .-> BUS
+        BUS --> P[Persister]
+        BUS --> D[Detection<br/>rules + ML scorer]
+        D -->|alerts| BUS
+        BUS --> CG[Case grouper]
+        BUS --> N[Narrator thread<br/>Gemini + BM25 RAG<br/>rate-limited queue]
     end
-
-    ME -->|md.orders| RS[(Redis Streams)]
-    ME -->|md.trades| RS
-    ME -->|md.book| RS
-    L[Label emitter] -->|sim.labels| RS
-
-    RS --> P[Persister<br/>consumer group]
-    P --> TS[(TimescaleDB<br/>+ pgvector)]
-
-    RS --> D[Detection service<br/>feature windows]
-    D --> R[Rule engine<br/>YAML thresholds]
-    D --> M[ML scorer<br/>IForest → LSTM-AE]
-    R --> AQ[alerts.raw]
-    M --> AQ
-    AQ --> RS
-
-    RS -->|alerts.raw| N[Narrator<br/>LLM + RAG]
-    N -->|retrieve rule chunks| TS
-    N -->|alerts.enriched| RS
-
-    RS --> API[FastAPI<br/>REST + WebSocket]
-    TS --> API
-    API --> UI[React dashboard<br/>ladder · chart · alert queue · case view]
-
-    TS --> G[Grafana]
-    TS --> EV[eval/evaluate.py<br/>precision · recall · F1]
-
-    PRE[[Pre-trade risk service<br/>future link]] -. accepted orders .-> RS
+    P --> DB[(SQLite file<br/>WAL mode)]
+    CG --> DB
+    N --> DB
+    DB --> UI[Streamlit dashboard<br/>ladder · price chart · case queue · case view]
+    DB --> EV[eval/evaluate.py<br/>precision · recall · F1 · sweep]
 ```
 
 **Key design decisions (be ready to explain these):**
 
 | Decision | Why |
 |---|---|
-| **Simulated clock, seeded RNG** | The simulator runs on its own clock with a speed factor rather than wall time, so a run with seed 42 always produces the same orders. That makes evaluation reproducible and tests deterministic. |
+| **Simulated clock, seeded RNG** | The simulator runs on its own clock with a speed factor rather than wall time. A run with seed 42 always produces the same orders, which makes evaluation reproducible and tests deterministic. |
 | **Prices as integer ticks** | `price_ticks: int` (e.g. 1 tick = ₹0.05). Float prices break equality checks in the order book (`0.1 + 0.2 != 0.3`). |
-| **Redis Streams with consumer groups** | Each consumer (persister, detector, narrator) reads at its own pace and acknowledges messages, so a crash leaves pending messages to replay instead of losing them. Pub/Sub would drop messages for anyone not listening. |
-| **The detector decides; the LLM only explains** | Alerts fire from rules or ML scores alone. The narrator enriches an alert that already exists. If the LLM fails, the alert still shows with a template narrative. This is the main guardrail. |
-| **pgvector inside TimescaleDB** | One Postgres instance holds the market data and the rule embeddings, with no extra service. Use the `timescale/timescaledb-ha:pg17` image, pinned to an exact tag, because it already ships pgvector. That image keeps its data at `/home/postgres/pgdata/data`, so mount the volume at `/home/postgres/pgdata`, not `/var/lib/postgresql/data`. |
-| **Local embeddings** (`all-MiniLM-L6-v2`, 384-dim, CPU) | RAG works offline and doesn't use up Gemini free-tier quota. Only narrative generation calls the API. |
-| **Single Python package + frontend in one repo** | `src/tradewatch/` with subpackages, managed by uv. This is simpler to explain in an interview than five micro-packages. It still counts as a monorepo: backend, frontend and infra live together. |
-| **Shared `Order` schema** | It uses the same field names as the pre-trade risk service. Later, the pre-trade service can publish accepted orders onto `md.orders`, and TradeWatch can feed flagged accounts back as a restricted list. That closes the loop. |
+| **`EventBus` interface, in-memory implementation** | Components publish and subscribe to named topics (`md.orders`, `md.trades`, `md.book`, `sim.labels`, `alerts.raw`, `alerts.enriched`) through a small `Protocol`. Today it's in-memory dispatch; in v2 a `RedisStreamsBus` implements the same interface and no component changes. This is the *ports and adapters* idea, and it's the answer to "why not Redis?". |
+| **SQLite in WAL mode** | It ships with Python, so there's nothing to install. WAL (write-ahead logging) lets the dashboard process read while the pipeline writes. We rejected DuckDB because it's faster for analytics but allows only one process to have a file open for writing, which clashes with a live dashboard reading from another process. |
+| **The detector decides; the LLM only explains** | Alerts fire from rules or ML scores alone. The narrator enriches an alert that already exists; if the LLM fails, the alert still shows with a template narrative. This is the main guardrail. |
+| **BM25 retrieval** | The rule corpus is ~100 chunks of legal text. Keyword-based BM25 works well on legal wording (exact terms such as "beneficial ownership"), needs no model download, and brute-force search over 100 chunks takes microseconds. You'll implement BM25 yourself (~40 lines), which is a good interview topic. Embeddings or hybrid search are a v2 upgrade. |
+| **MLP autoencoder (scikit-learn)** | It learns to reconstruct normal feature sequences; a high reconstruction error means anomalous. Using `MLPRegressor` on flattened sequences of windows avoids a PyTorch install. An LSTM version is an optional upgrade, and comparing the two is a good learning exercise. |
+| **Streamlit dashboard** | Pure Python, with auto-refreshing fragments, so you can focus on the ML. React is v2. |
+| **Shared `Order` schema** | It uses the same field names as the pre-trade risk service. Later, the pre-trade service can publish accepted orders onto `md.orders`, and TradeWatch can feed flagged accounts back as a restricted list. |
 
 ---
 
@@ -66,44 +58,49 @@ flowchart LR
 
 ```
 tradewatch/
-├── CLAUDE.md                  # brief + plan + rules for future sessions
+├── CLAUDE.md
+├── DESIGN.md
 ├── README.md
-├── pyproject.toml             # uv project; ruff, pytest, mypy config
+├── pyproject.toml             # uv project; ruff, mypy, pytest config
 ├── uv.lock
-├── docker-compose.yml
-├── .env.example               # GEMINI_API_KEY=, LLM_PROVIDER=gemini, LLM_MODEL=, DB/Redis URLs
-├── .gitignore                 # includes .env
-├── .github/workflows/ci.yml   # ruff + mypy + pytest (+ frontend build later)
+├── .env.example               # GEMINI_API_KEY=, LLM_PROVIDER=gemini, LLM_MODEL=, DB_PATH=
+├── .gitignore                 # includes .env, *.db, .venv
+├── .gitattributes             # normalise line endings
+├── .github/workflows/ci.yml   # ruff + mypy + pytest
 ├── config/
 │   ├── sim.yaml               # agents, counts, seed, speed, manipulation schedule
 │   └── rules.yaml             # detection thresholds (rule ids cite SEBI/MAR)
-├── corpus/                    # public rule texts (chunked for RAG) + SOURCES.md
-├── db/migrations/             # SQL: hypertables, indexes, pgvector table
+├── corpus/                    # rule texts (chunked for RAG) + SOURCES.md
 ├── src/tradewatch/
-│   ├── common/                # Pydantic schemas, config loader, stream names, clock
-│   ├── orderbook/             # book.py, engine.py (matching, cancels, STP)
-│   ├── sim/                   # agents/, market.py, labels.py, run.py
-│   ├── streaming/             # producer/consumer helpers, persister
-│   ├── detection/             # features.py, rules/, ml/ (iforest, lstm_ae), service.py
-│   ├── narrator/              # llm/ (client + providers), rag/, prompts/, guardrails.py
-│   └── api/                   # FastAPI app, routes, websocket hub
-├── eval/evaluate.py           # matches alerts ↔ labels, prints/saves metrics table
+│   ├── common/                # Pydantic schemas, config loader, topics, sim clock
+│   ├── orderbook/             # book.py, engine.py (matching, cancels, self-trade prevention)
+│   ├── sim/                   # agents/, market.py, labels.py
+│   ├── bus/                   # EventBus protocol + InMemoryBus
+│   ├── storage/               # SQLite schema, persister, query helpers
+│   ├── detection/             # features.py, rules/, ml/ (iforest, autoencoder), cases.py
+│   ├── narrator/              # llm/ (client + providers), rag/bm25.py, prompts/, guardrails.py
+│   ├── dashboard/             # Streamlit app
+│   ├── pipeline.py            # wires all components and runs the loop
+│   ├── evaluation.py          # precision/recall/F1, FP breakdown, sweep
+│   └── cli.py                 # `tradewatch run | train | eval | dashboard`
+├── eval/                     # results.md, results.csv, sweep.csv (written by `tradewatch eval`)
 ├── tests/                     # mirrors src/ layout
-├── frontend/                  # Vite + React + TS + Tailwind
-└── infra/grafana/             # provisioned datasources + dashboards
+└── docs/learning/             # phase-N.md revision notes
 ```
+
+**Dependencies (all small pip packages):** numpy, pandas, scikit-learn, pydantic, pydantic-settings, pyyaml, google-genai, streamlit, plotly; dev: pytest, hypothesis, ruff, mypy.
 
 ---
 
 ## 3. Data schemas
 
-All events are Pydantic models in `tradewatch.common.schemas`, serialised to Redis as JSON, and persisted with the same field names.
+All events are Pydantic models in `tradewatch.common.schemas`. They are published on the EventBus and persisted to SQLite with the same field names. List fields (bids, order_ids, evidence) are stored as JSON text. Index `(account_id, symbol, ts)` on orders and trades.
 
-### Order event: stream `md.orders`, table `orders` (hypertable on `ts`)
+### Order event: topic `md.orders`, table `orders`
 | field | type | notes |
 |---|---|---|
 | event_id | UUID | |
-| ts | int (ns, sim clock) | stored as `timestamptz` |
+| ts | int (ns, sim clock) | stored as INTEGER (ns) |
 | symbol | str | e.g. `TWX` |
 | order_id | str | |
 | account_id | str | |
@@ -115,28 +112,28 @@ All events are Pydantic models in `tradewatch.common.schemas`, serialised to Red
 | qty | int | remaining qty after MODIFY |
 | tif | `GTC` \| `IOC` | |
 
-### Trade: stream `md.trades`, table `trades`
+### Trade: topic `md.trades`, table `trades`
 `trade_id, ts, symbol, price_ticks, qty, buy_order_id, sell_order_id, buy_account_id, sell_account_id, buy_owner_id, sell_owner_id, aggressor_side`
 
-### Book snapshot: stream `md.book`, table `book_snapshots`
+### Book snapshot: topic `md.book`, table `book_snapshots`
 `ts, symbol, bids: [[price_ticks, qty], …×10], asks: […×10], best_bid, best_ask, mid, spread_ticks, imbalance_l5` (taken every 100 ms of sim time)
 `imbalance_l5 = (bid_qty_top5 − ask_qty_top5) / (bid_qty_top5 + ask_qty_top5)`
 
-### Ground-truth label: stream `sim.labels`, table `labels`
+### Ground-truth label: topic `sim.labels`, table `labels`
 `episode_id, pattern (spoofing|layering|wash_trade), symbol, account_ids[], start_ts, end_ts, order_ids[], trade_ids[]`
-The manipulator agent emits this *as it executes* the manipulation. The detector never reads this stream.
+The manipulator agent emits this *as it executes* the manipulation. The detector never subscribes to this topic.
 
-### Features: table `features` (hypertable)
+### Features: table `features` 
 `ts (window end), account_id, symbol, window_s` plus the feature columns in §4.4.
 
-### Alert: stream `alerts.raw`, table `alerts`
+### Alert: topic `alerts.raw`, table `alerts`
 | field | type |
 |---|---|
 | alert_id | UUID |
 | created_ts | int |
 | symbol, account_id | str |
 | pattern | `spoofing` \| `layering` \| `wash_trade` \| `anomaly` |
-| detector | `rule` \| `iforest` \| `lstm_ae` |
+| detector | `rule` \| `iforest` \| `autoencoder` |
 | rule_id | str \| null (e.g. `SPOOF-001`) |
 | severity | `LOW` \| `MEDIUM` \| `HIGH` |
 | score | float |
@@ -144,12 +141,12 @@ The manipulator agent emits this *as it executes* the manipulation. The detector
 | evidence | JSON: `{metrics: {...}, order_ids: [], trade_ids: []}` |
 | status | `OPEN` \| `ACK` \| `ESCALATED` \| `CLOSED` |
 
-### Narrative: stream `alerts.enriched`, table `alert_narratives`
+### Narrative: topic `alerts.enriched`, table `alert_narratives`
 `alert_id, pattern (echo), severity (echo), evidence_points: [str], citations: [{chunk_id, source, article, excerpt}], narrative, model, prompt_version, fallback_used: bool, generated_at`
 
 ### RAG corpus: table `rule_chunks`
 Build it from the **official, latest consolidated texts**: the SEBI PFUTP Regulations as amended (the latest amendment came into force on 1 July 2024), EU MAR (Reg. 596/2014) Art. 12 and Annex I, and optionally Delegated Reg. 2016/522 Annex II, which gives detailed practice examples. Record the URL and retrieval date for each file in `corpus/SOURCES.md`. Before Phase 7, check every clause cited in §4 against the downloaded text.
-`chunk_id, source (SEBI_PFUTP_2003 | EU_MAR), article, text, embedding vector(384)`
+`chunk_id, source (SEBI_PFUTP_2003 | EU_MAR), article, text`. The BM25 index is built in memory at start-up. These are small text files: save the official pages or PDFs yourself and store the extracted text in `corpus/`.
 
 ---
 
@@ -199,7 +196,7 @@ All thresholds live in `config/rules.yaml`. Numbers below are starting defaults 
 `n_orders, order_to_trade_ratio, cancel_rate, median_order_lifetime_s, p10_order_lifetime_s, fill_ratio, mean_size_vs_depth, max_size_vs_depth, mean_dist_from_touch_ticks, distinct_levels_same_side, opp_side_exec_after_cancel, imbalance_delta_during_orders, same_owner_trade_frac, counterparty_concentration, round_trips, net_pos_change_over_gross`
 
 - **Isolation Forest:** trained on windows from a **clean** sim run that has no manipulators (novelty detection, so we learn what normal looks like). Threshold = 99th percentile of anomaly score on a clean validation run.
-- **LSTM autoencoder:** the input is a sequence of the last 20 windows per account (16 features, standardised). Small model: 1-layer LSTM with 32 hidden units, CPU-only. An alert fires when reconstruction error is above the 99th percentile of clean-validation error.
+- **Autoencoder:** the input is the last 5 windows per account (13 features each, standardised), flattened to 65 values. A scikit-learn `MLPRegressor` with a 65 → 64 → 16 → 64 → 65 shape is trained to reproduce its input on clean data. An alert fires when reconstruction error is above the 99th percentile of clean-validation error. (Optional: an LSTM version in PyTorch, compared against this.)
 - ML alerts get `pattern = anomaly`. The top-3 features by deviation go into the evidence, and the narrator receives them so it can say *which behaviour* looked abnormal.
 
 ### 4.5 Hard negatives (legitimate agents that *look* suspicious)
@@ -230,9 +227,10 @@ Analysts work cases, not raw alerts. All alerts on the same account and symbol w
 
 ---
 
+
 ## 6. LLM guardrails (Phase 7)
 
-1. The narrator only consumes alerts that already exist. It has no write path to `alerts.raw` and cannot create, suppress or re-score an alert.
+1. The narrator only consumes alerts that already exist. It has no way to publish on `alerts.raw` and cannot create, suppress or re-score an alert.
 2. Output is validated with Pydantic. `pattern` and `severity` must **echo** the detector's values exactly, or the output is rejected.
 3. Every citation's `chunk_id` must be one of the retrieved chunks. Unknown citations get rejected, and that blocks invented regulations.
 4. Every number in the narrative must appear in `evidence.metrics`. A simple regex check enforces this.
@@ -242,20 +240,22 @@ Analysts work cases, not raw alerts. All alerts on the same account and symbol w
 
 ---
 
+
+---
+
 ## 7. Phases and branches
 
 | # | Branch | Done when |
 |---|---|---|
-| 0 | — | All tools at required versions |
-| 1 | `feat/phase-1-scaffold` | `docker compose up` starts Redis, TimescaleDB and Grafana healthy; CI is green |
+| 0 | — | Python, uv, Git and VS Code ready; project outside OneDrive |
+| 1 | `feat/phase-1-scaffold` | uv project, ruff/mypy/pytest pass, CI green, config loader works |
 | 2 | `feat/phase-2-orderbook` | Matching engine passes unit and property tests (Hypothesis) |
-| 3 | `feat/phase-3-simulator` | A seeded run produces orders, trades and labels; the price path looks sane |
-| 4 | `feat/phase-4-streaming` | Sim → Redis → TimescaleDB end to end; replay after a consumer crash works |
-| 5 | `feat/phase-5-rules` | Rule detectors fire on injected episodes; first eval table |
-| 6 | `feat/phase-6-ml` | IForest + LSTM-AE scores; full eval table per detector × pattern |
-| 7 | `feat/phase-7-narrator` | Enriched alerts with valid citations; guardrail tests pass |
-| 8 | `feat/phase-8-api` | REST + WebSocket endpoints with tests |
-| 9 | `feat/phase-9-dashboard` | Live ladder, chart, alert queue and case view |
-| 10 | `feat/phase-10-polish` | README, demo GIF, results table, one-command startup, deploy option |
+| 3 | `feat/phase-3-simulator` | A seeded run produces orders, trades, labels and hard negatives; price path looks sane |
+| 4 | `feat/phase-4-bus-storage` | `tradewatch run` streams sim → EventBus → SQLite; a second process can read while it writes |
+| 5 | `feat/phase-5-rules` | Rule detectors fire on injected episodes; case grouping; first eval table |
+| 6 | `feat/phase-6-ml` | Isolation Forest + autoencoder; full eval (per detector × pattern, sweep, FP breakdown) |
+| 7 | `feat/phase-7-narrator` | Gemini narratives with BM25 citations; guardrail tests pass (with a mocked LLM) |
+| 8 | `feat/phase-8-dashboard` | Streamlit: live ladder, price chart, case queue, case view with evidence and narrative |
+| 9 | `feat/phase-9-polish` | README with diagram, demo GIF, results table, one-command start, v2 roadmap |
 
-Commits use conventional types (`feat:`, `fix:`, `test:`, `docs:`, `chore:`, `ci:`). Each branch is merged via a PR.
+Commits use conventional types (`feat:`, `fix:`, `test:`, `docs:`, `chore:`, `ci:`). Each branch is merged via a pull request.
