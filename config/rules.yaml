@@ -1,0 +1,43 @@
+# Detection thresholds. Rule IDs are cited in alerts and narratives.
+spoofing:
+  rule_id: SPOOF-001
+  size_vs_depth_min: 3.0        # order qty >= 3 x median visible qty at top 5 levels
+  max_ticks_from_best: 2
+  max_lifetime_s: 2.0
+  max_fill_ratio: 0.10
+  opposite_exec_grace_s: 1.0    # opposite trade may land up to 1 s after the cancel
+  min_opposite_qty: 1
+  repeat_window_s: 300          # >= 3 episodes in 5 min -> HIGH
+  repeat_count_high: 3
+  mid_move_ticks_high: 2
+
+layering:
+  rule_id: LAYER-001
+  window_s: 5.0
+  min_orders: 4
+  min_distinct_levels: 3
+  ladder_vs_depth_min: 1.5
+  cancel_within_s: 3.0
+  min_cancelled_frac: 0.8
+  max_opposite_order_ratio: 0.25 # layering is one-sided; market makers quote both sides
+  imbalance_shift_high: 0.3
+
+wash:
+  direct_rule_id: WASH-001
+  pattern_rule_id: WASH-002
+  cooldown_s: 60                # one WASH-001 alert per account pair per minute
+  window_s: 60
+  min_round_trips: 3
+  max_price_range_ticks: 1
+  max_net_over_gross: 0.10
+  min_pair_volume: 20
+
+cases:
+  group_window_s: 600
+
+ml:
+  window_s: 30
+  step_s: 5
+  seq_len: 5                    # windows per autoencoder sequence (5 x 5 s step = 25 s of history)
+  threshold_percentile: 99.0
+  cooldown_s: 30
