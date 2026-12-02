@@ -1,0 +1,35 @@
+# Market simulator configuration. Every run with the same seed is identical.
+seed: 42
+symbol: TWX
+tick_size_rupees: 0.05        # display only; all prices are integer ticks
+start_price_ticks: 2000       # 2000 ticks x 0.05 = Rs 100.00
+step_ms: 100                  # one simulation step = 100 ms of sim time
+duration_s: 600               # 10 minutes of simulated trading
+speed: 0                      # 0 = as fast as possible; 1 = real time; 5 = 5x real time
+fair_value_vol_ticks: 0.25    # random-walk volatility of the hidden 'fair value' per step
+impact_per_lot: 0.004         # how far each aggressive lot pushes fair value (ticks)
+
+agents:
+  market_makers: 3
+  mm_quote_size: 50
+  mm_levels: 3
+  mm_half_spread_ticks: 1
+  mm_requote_prob: 0.5        # chance per step to cancel and re-quote (why MMs cancel so much)
+  noise_traders: 12
+  noise_trade_prob: 0.04      # per trader per step
+  noise_size_max: 30
+  momentum_traders: 2
+  momentum_lookback_steps: 20
+  # Hard negatives: honest agents that look a bit like manipulators
+  institutional_sellers: 1    # rest a big order, cancel it when price moves away
+  ladder_quoters: 1           # post several levels on one side and leave them resting
+  frequent_pair: true         # two unrelated accounts that often trade with each other
+
+manipulation:
+  enabled: true
+  spoof_episodes: 8
+  layer_episodes: 8
+  wash_owner_episodes: 6      # two accounts, same beneficial owner
+  wash_collusive_episodes: 6  # two accounts, different owners, round-tripping
+  spoof_size_multiplier: 5.0  # spoof size vs median visible level size (intensity knob)
+  layer_count: 5              # orders in each layering ladder (intensity knob)
